@@ -68,6 +68,20 @@ GENERAR_POSTERS_PRUEBA = True
 # Fuente de datos: el notebook intenta leer DIRECTO de PostgreSQL (esquema dw de la Fase 1);
 # si no hay conexión (p.ej. en Colab), cae automáticamente a los CSV de data/processed.
 DB_URL = "postgresql+psycopg2://postgres:postgres@localhost:5432/dvdrental"
+
+# --- Pósters: conectar a TMDB por URL (sin descargar una carpeta de 1000 archivos) ---
+# Como los títulos de DVD Rental son ficticios, los pósters reales se piden por GÉNERO.
+# La API key se lee de la variable de entorno o del .env (NO se escribe aquí, para no subirla a git).
+TMDB_API_KEY = os.getenv("TMDB_API_KEY", "")
+if not TMDB_API_KEY:
+    try:
+        from dotenv import load_dotenv
+        load_dotenv("../01_Preparacion_Obtencion_Posters/.env")   # local: lee la key del .env de la Fase 1
+        TMDB_API_KEY = os.getenv("TMDB_API_KEY", "")
+    except Exception:
+        pass
+# (Si queda vacía —p.ej. en Colab— el notebook usa placeholders. Pega tu key aquí SOLO si no la vas a subir.)
+USAR_TMDB_URL = True   # True: usa URLs de pósters reales por género; si una URL falla -> placeholder.
 """)
 
 md("""
@@ -111,51 +125,70 @@ os.makedirs(POSTER_DIR, exist_ok=True)
 if MAX_FILMS:
     films = films.head(MAX_FILMS).copy()
 
-# ¿Existe el póster real en disco? (poster_file puede ser NaN si no se descargó)
-def real_poster_path(fn):
-    if isinstance(fn, str) and fn.strip():
-        p = os.path.join(POSTER_DIR, fn)
-        if os.path.exists(p):
-            return p
-    return None
-films["poster_full"] = films["poster_file"].apply(real_poster_path)
-n_reales = int(films["poster_full"].notna().sum())
-print("Pósters reales encontrados:", n_reales)
+import hashlib, textwrap, time, requests
+from PIL import Image, ImageDraw, ImageFont
+def _h(s): return int(hashlib.md5(str(s).encode()).hexdigest(), 16)
 
-# --- Fallback de PRUEBA: generar placeholders deterministas si faltan pósters reales ---
-if n_reales < 100 and GENERAR_POSTERS_PRUEBA:
-    print("⚠ Pocos pósters reales -> generando PLACEHOLDERS de prueba (reemplázalos por los de TMDB para el entregable).")
-    import hashlib, textwrap
-    from PIL import Image, ImageDraw, ImageFont
-    def _h(s): return int(hashlib.md5(str(s).encode()).hexdigest(), 16)
-    def gen_placeholder(row, size=(224, 224)):
-        w, h = size; img = Image.new("RGB", size); px = img.load()
-        seed = _h(row["title"]); base = _h(str(row["category"]))
-        r = 60 + base % 180; g = 60 + (base // 7) % 180; b = 60 + (seed) % 180
-        for y in range(h):
-            for x in range(w):
-                px[x, y] = (int(r*(0.5+0.5*x/w)), int(g*(0.4+0.6*y/h)), int(b*(0.6+0.4*(x+y)/(w+h))))
-        d = ImageDraw.Draw(img)
-        try: font = ImageFont.truetype("DejaVuSans-Bold.ttf", 15)
-        except: font = ImageFont.load_default()
-        d.rectangle([0, h-58, w, h], fill=(0, 0, 0))
-        d.text((6, h-54), textwrap.fill(str(row["title"]), 18)[:60], fill=(255, 255, 255), font=font)
-        d.text((6, 6), str(row["category"]), fill=(255, 255, 255), font=font)
-        return img
-    paths = []
-    for _, row in films.iterrows():
-        p = os.path.join(POSTER_DIR, f"test_{int(row['film_id']):05d}.jpg")
+# Mapeo de los géneros (ficticios) de DVD Rental -> IDs de género de TMDB
+TMDB_GEN = {"Action":28,"Animation":16,"Children":10751,"Classics":36,"Comedy":35,
+            "Documentary":99,"Drama":18,"Family":10751,"Foreign":18,"Games":28,
+            "Horror":27,"Music":10402,"New":878,"Sci-Fi":878,"Sports":99,"Travel":99}
+IMG_BASE = "https://image.tmdb.org/t/p/w342"
+
+def discover_posters(gid, pages=3):
+    urls = []
+    for pg in range(1, pages+1):
+        for _ in range(3):                                   # reintentos (red intermitente)
+            try:
+                r = requests.get("https://api.themoviedb.org/3/discover/movie",
+                                 params={"api_key":TMDB_API_KEY,"with_genres":gid,
+                                         "sort_by":"popularity.desc","page":pg}, timeout=10)
+                if r.status_code == 200:
+                    urls += [IMG_BASE+m["poster_path"] for m in r.json().get("results",[]) if m.get("poster_path")]
+                    break
+            except Exception:
+                time.sleep(1)
+    return urls
+
+# 1) Asignar una URL de póster REAL por película según su género (vía TMDB discover)
+films["poster_src"] = None
+if USAR_TMDB_URL and TMDB_API_KEY:
+    print("Conectando a TMDB para URLs de pósters reales (por género)...")
+    pools = {}
+    for cat in sorted(films["category"].dropna().unique()):
+        pools[cat] = discover_posters(TMDB_GEN.get(cat, 18))
+        print(f"  {cat:12s}: {len(pools[cat])} pósters")
+    def asignar_url(row):
+        pool = pools.get(row["category"]) or []
+        return pool[_h(row["film_id"]) % len(pool)] if pool else None
+    films["poster_src"] = films.apply(asignar_url, axis=1)
+    print("Con URL de TMDB:", int(films["poster_src"].notna().sum()), "/", len(films))
+
+# 2) Placeholder local SOLO para las que no consiguieron URL (red caída / sin pool)
+def gen_placeholder(row, size=(224,224)):
+    w,h=size; img=Image.new("RGB",size); px=img.load(); seed=_h(row["title"]); base=_h(str(row["category"]))
+    r=60+base%180; g=60+(base//7)%180; b=60+seed%180
+    for y in range(h):
+        for x in range(w): px[x,y]=(int(r*(0.5+0.5*x/w)),int(g*(0.4+0.6*y/h)),int(b*(0.6+0.4*(x+y)/(w+h))))
+    d=ImageDraw.Draw(img)
+    try: font=ImageFont.truetype("DejaVuSans-Bold.ttf",15)
+    except: font=ImageFont.load_default()
+    d.rectangle([0,h-58,w,h],fill=(0,0,0)); d.text((6,h-54),textwrap.fill(str(row["title"]),18)[:60],fill=(255,255,255),font=font)
+    d.text((6,6),str(row["category"]),fill=(255,255,255),font=font); return img
+
+faltan = films["poster_src"].isna()
+if faltan.any():
+    print(f"{int(faltan.sum())} sin URL -> placeholder local")
+    for i, row in films[faltan].iterrows():
+        p = os.path.join(POSTER_DIR, f"ph_{int(row['film_id']):05d}.jpg")
         if not os.path.exists(p): gen_placeholder(row).save(p)
-        paths.append(p)
-    films["poster_full"] = paths
-else:
-    films = films[films["poster_full"].notna()].copy()
+        films.at[i, "poster_src"] = p
 
 films = films.reset_index(drop=True)
 films["idx"] = films.index
-print("Películas con póster disponible:", len(films))
-assert len(films) >= 100, "Se requieren >=100 pósters (descarga TMDB o activa GENERAR_POSTERS_PRUEBA)."
-display(films.head()[["idx","film_id","title","category","rating"]])
+print("Películas listas:", len(films))
+assert len(films) >= 100
+display(films.head()[["idx","film_id","title","category"]])
 print("Géneros reales:", sorted(films["category"].dropna().unique().tolist()))
 """)
 
@@ -180,19 +213,38 @@ preprocess = T.Compose([
     T.Normalize(mean=[0.485,0.456,0.406], std=[0.229,0.224,0.225]),
 ])
 
+import requests, time
+from io import BytesIO
+_img_cache = {}
+def load_image(src):
+    # Carga una imagen desde URL (http) o ruta local, con caché y reintentos
+    if src in _img_cache: return _img_cache[src]
+    im = None
+    if isinstance(src, str) and src.startswith("http"):
+        for _ in range(2):
+            try:
+                r = requests.get(src, timeout=10); r.raise_for_status()
+                im = Image.open(BytesIO(r.content)).convert("RGB"); break
+            except Exception: time.sleep(0.3)
+    else:
+        try: im = Image.open(src).convert("RGB")
+        except Exception: im = None
+    _img_cache[src] = im
+    return im
+
 @torch.no_grad()
-def embed_posters(paths, bs=32):
+def embed_posters(srcs, bs=32):
     feats = []
-    for i in tqdm(range(0, len(paths), bs), desc="Embeddings visuales"):
+    for i in tqdm(range(0, len(srcs), bs), desc="Embeddings visuales (URL/TMDB)"):
         imgs = []
-        for p in paths[i:i+bs]:
-            try:    imgs.append(preprocess(Image.open(p).convert("RGB")))
-            except Exception: imgs.append(torch.zeros(3,224,224))
+        for s in srcs[i:i+bs]:
+            im = load_image(s)
+            imgs.append(preprocess(im) if im is not None else torch.zeros(3,224,224))
         x = torch.stack(imgs).to(DEVICE)
         feats.append(resnet(x).cpu().numpy())
     return np.vstack(feats)
 
-visual_embeddings = embed_posters(films["poster_full"].tolist())
+visual_embeddings = embed_posters(films["poster_src"].tolist())
 np.save(os.path.join(OUT_DIR, "visual_embeddings.npy"), visual_embeddings)
 print("visual_embeddings:", visual_embeddings.shape)
 """)
@@ -210,12 +262,13 @@ print("Consulta:", films.loc[ej,"title"], "|", films.loc[ej,"category"])
 display(recommend_visual(ej, 5))
 """)
 code(r"""
-# Vista previa de pósters reales
+# Vista previa de pósters (cargados por URL de TMDB)
 fig, axes = plt.subplots(1,5, figsize=(15,3))
 for ax,i in zip(axes, range(5)):
-    ax.imshow(Image.open(films.loc[i,"poster_full"])); ax.axis("off")
-    ax.set_title(films.loc[i,"title"][:18], fontsize=8)
-plt.suptitle("Pósters reales (TMDB)"); plt.show()
+    im = load_image(films.loc[i,"poster_src"])
+    if im is not None: ax.imshow(im)
+    ax.axis("off"); ax.set_title(films.loc[i,"title"][:18], fontsize=8)
+plt.suptitle("Pósters reales de TMDB (por género)"); plt.show()
 """)
 code(r"""
 from sklearn.manifold import TSNE
