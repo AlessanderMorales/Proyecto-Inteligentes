@@ -429,7 +429,7 @@ plt.ylabel("Precisión@5  (relevante = mismo género real)"); plt.title("Mejora 
 """)
 code(r"""
 import json
-films.drop(columns=["poster_full"]).to_csv(os.path.join(OUT_DIR,"films_modeladas.csv"), index=False)
+films.drop(columns=["poster_src","poster_full"], errors="ignore").to_csv(os.path.join(OUT_DIR,"films_modeladas.csv"), index=False)
 json.dump({"precision5_visual":p_visual, "precision5_multimodal":p_combined, "silhouette":sil,
            "acc_gru":gru_hist['test_acc'][-1], "acc_lstm":lstm_hist['test_acc'][-1]},
           open(os.path.join(OUT_DIR,"metrics.json"),"w"), indent=2)
